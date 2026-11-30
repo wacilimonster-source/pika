@@ -1,6 +1,6 @@
 {
-  "sha256": "c2dedd2ca18c99520863a8da841ff7ce9520c1460816efba97a11b8538765ee9",
-  "version": "1.12.4",
-  "apkUrl": "https://github.com/wacilimonster-source/pika/releases/download/v1.12.4/pika-v1.12.4.apk",
-  "notes": "v1.12.4 更新（界面精简：底部标签栏高度压缩）：\n\n1. 底部四个标签栏（首页/分类/搜索/我的）高度由 Material 3 默认 80dp 压缩到 64dp，内容区多出约一行列表的高度；图标 22dp 与 11sp 标签字号不变。\n2. 实现说明：M3 NavigationBar 内部固定 80dp 最小高度，原 heightIn(min = 64dp) 从未生效；改为精确高度钳制，并把手势条 inset 移到外层 padding（内部 windowInsets 置零），手势条区域用同一 surface 底色补齐避免色差，图标+标签不会被 inset 挤压裁切。\n3. 验证：compileReleaseKotlin、testReleaseUnitTest、code-health --check 通过；AVD 实测登录后底栏渲染高度 168px（2.625 密度 = 64dp，四个 item 容器无压缩），浅色/深色/字体缩放 1.3 下标签与选中指示胶囊完整无裁切，Tab 点击跳转正常，冷启动 0 崩溃。\n4. 签名与上一版一致（SHA-1 e7284370…aa7b），可直接覆盖安装，检查更新不受影响。"
+  "sha256": "e32a08b9187c3a2e56ee15554eb92c88ad9e85420fa376b649e440bbecc049b5",
+  "version": "1.12.5",
+  "apkUrl": "https://github.com/wacilimonster-source/pika/releases/download/v1.12.5/pika-v1.12.5.apk",
+  "notes": "v1.12.5 更新（稳定性修复：搜索 / 关注 / 阅读器 / 下载 / 收藏）：\n\n1. 清空搜索不再用旧关键词补发请求：重置时先清空关键词再归位排序，避免旧词重新写入历史、骨架屏空转；断网实测清空后立即回到搜索历史。\n2. 关注流多词拉取超时（120 秒）改为按来源失败处理并透出提示，不再把超时当成整体取消导致下拉刷新转圈卡死。\n3. 评论发送后作废在途的旧分页请求（gen + seq 双校验），避免旧评论页在发送成功后覆盖或追加列表。\n4. 阅读器横滑↔滚动流切换后重新加载条漫切片缓存，并在定位时做 3 秒校正，长图章节不再定位偏早；实测 13 页章节往返切换保持第 4 页。\n5. 下载速度改为按任务自身字节增量计算，并发下载时总速度不再翻倍、单任务速度不再失真。\n6. 章节已读标记写入串行化，切章时与在途进度保存并发不再丢章节打勾。\n7. 多词搜索不再单独探测页数：直接用首页响应自带的总页数，避免探测失败静默退化为只拉第 1 页；关注流的同型逻辑一并修正。\n8. 收藏翻页失败时回滚页码，并在列表非空时也用 Snackbar 提示；旧内容不再顶着新页码静默失败。\n9. 验证：compileReleaseKotlin、testReleaseUnitTest、code-health --check 通过；emulator-5557 登录后实测清空搜索（断网）、多词搜索、阅读器模式往返、收藏翻页断网失败提示、整本下载均正常，0 崩溃。\n10. 签名与上一版一致（SHA-1 e7284370…aa7b），可直接覆盖安装。"
 }
