@@ -17,8 +17,11 @@ import com.pika.data.FollowSettings
 import com.pika.data.RankCache
 import com.pika.data.UpdatedAtCache
 import com.pika.network.PicaClient
+import java.io.IOException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +29,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
 
 /** 关注来源类型 */
 private enum class FollowTargetType { AUTHOR, KEYWORD }
@@ -541,37 +545,38 @@ class HomeViewModel : ViewModel() {
             return emptyList()
         }
         val semaphore = Semaphore(4)
-        val wordPageCounts: List<Pair<String, Int>> = coroutineScope {
-            words.map { word ->
-                async {
-                    semaphore.withPermit {
-                        kotlinx.coroutines.delay(250)
-                        val first = runCatchingCancellable {
-                            source.searchWithRetry(word, 1, categories = categories)
-                        }.getOrNull()
-                        word to (first?.pages ?: 1).coerceIn(1, 50)
-                    }
-                }
-            }.map { it.await() }
-        }
-        val wordSets: List<List<ComicSummary>> = kotlinx.coroutines.withTimeout(120_000) {
-            coroutineScope {
-                wordPageCounts.map { (word, pages) ->
-                    async {
-                        (1..pages).mapNotNull { p ->
-                            // 服务端已限流冷却：继续请求必然全失败并不断续期冷却，
-                            // 拖垮首页/搜索/排行榜（此前缺此检查）。
-                            if (PicaClient.rateLimitRemaining() > 0) return@mapNotNull null
-                            semaphore.withPermit {
-                                kotlinx.coroutines.delay(250)
-                                runCatchingCancellable {
-                                    source.searchWithRetry(word, p, categories = categories)
-                                }.getOrNull()?.items
+        // 首页响应自带总页数：不再单独探测页数，既少一次重复请求，也避免「探测失败
+        // 按 1 页处理」把该词结果静默截断。首页失败则按来源失败交给上层计数。
+        val wordSets: List<List<ComicSummary>> = try {
+            withTimeout(120_000) {
+                coroutineScope {
+                    words.map { word ->
+                        async {
+                            val first = semaphore.withPermit {
+                                delay(250)
+                                source.searchWithRetry(word, 1, categories = categories)
                             }
-                        }.flatten()
-                    }
-                }.map { it.await() }
+                            val pages = first.pages.coerceIn(1, 50)
+                            val rest = (2..pages).mapNotNull { p ->
+                                // 服务端已限流冷却：继续请求必然全失败并不断续期冷却，
+                                // 拖垮首页/搜索/排行榜。
+                                if (PicaClient.rateLimitRemaining() > 0) return@mapNotNull null
+                                semaphore.withPermit {
+                                    delay(250)
+                                    runCatchingCancellable {
+                                        source.searchWithRetry(word, p, categories = categories)
+                                    }.getOrNull()?.items
+                                }
+                            }.flatten()
+                            first.items + rest
+                        }
+                    }.map { it.await() }
+                }
             }
+        } catch (e: TimeoutCancellationException) {
+            // 超时只应判为该来源失败：直接外抛 CancellationException 会取消整个刷新，
+            // 且 finally 的 isActive 守卫会漏掉 loading 复位（下拉转圈永久卡住）。
+            throw IOException("关键词关注拉取超时（120 秒）")
         }
         val wordIds = wordSets.map { set -> set.map { it.id }.toSet() }
         val common = wordIds[0].filter { id -> wordIds.all { it.contains(id) } }

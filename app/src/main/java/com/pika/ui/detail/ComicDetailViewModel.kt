@@ -413,7 +413,8 @@ class ComicDetailViewModel : ViewModel() {
         viewModelScope.launch {
             try {
                 val result = src().comments(comicId, page)
-                if (gen != loadGeneration) return@launch
+                // seq 也必须匹配：send() 成功后已作废旧分页请求，在途旧响应不得再发布
+                if (gen != loadGeneration || seq != commentSeq) return@launch
                 // 追加前按 id 去重：分页漂移产生的重复评论会让 LazyColumn key 重复而闪退
                 _comments.value = if (page == 1) result.items
                 else (_comments.value + result.items).distinctBy { it.id }

@@ -173,8 +173,6 @@ class SearchViewModel : ViewModel() {
         search(_keyword.value, page = 1)
     }
 
-    fun resetFilters() = updateFilter(sort = ComicSort.DD)
-
     /** 完全重置搜索状态（含标签筛选、在途任务、多词临时数据） */
     fun resetAll() {
         // 必须取消在途任务并清空判据：多词交集靠 words == _activeSearchWords 判断是否过期，
@@ -189,8 +187,10 @@ class SearchViewModel : ViewModel() {
         _loading.value = false
         _searchError.value = null
         _selectedTag.value = null
-        resetFilters()
+        // 必须先清空关键词再归位排序：排序归位若走 updateFilter→search，
+        // 会在关键词尚未清空时触发旧词请求（还会把旧词重新写回历史并拉起骨架屏）。
         _keyword.value = ""
+        _sort.value = ComicSort.DD
         _comics.value = emptyList()
         _endReached.value = false
         _totalPages.value = 1
@@ -201,7 +201,7 @@ class SearchViewModel : ViewModel() {
         searchJob?.cancel()
         multiSearchJob?.cancel()
         hasSearched = true
-        // 空关键词不发请求：筛选条件变化（selectTag / updateSortOnly / resetFilters）在
+        // 空关键词不发请求：筛选条件变化（selectTag / updateSortOnly）在
         // 关键词为空时也会调到此处，此前会打一次无意义的空搜索，加剧服务端限流压力。
         if (keyword.isBlank()) {
             _keyword.value = ""
@@ -300,20 +300,9 @@ class SearchViewModel : ViewModel() {
             // 这里分别记录「请求失败次数」与「是否被限流提前打断」，最终透出。
             var fetchFailures = 0
             var rateLimited = false
-            // 注意：async 必须挂在 coroutineScope 的 this 上（结构化并发）。
-            // 原实现误用外部 viewModelScope，导致 await 抛异常时这些子协程不被取消，
-            // 会继续发请求并往共享容器塞数据，污染下一次搜索。
-            val wordPageCountDefs = words.map { word ->
-                async {
-                    delay(250)
-                    val first = runCatchingCancellable {
-                        source.searchWithRetry(word, startPage, _sort.value, categories, pageRetryCount + 1)
-                    }.getOrNull()
-                    // 探测失败不计数：pages 回退 1 后阶段 2 会重拉该词第 1 页，可自愈
-                    word to (first?.pages ?: 1).coerceIn(1, 50)
-                }
-            }
-            val wordPageCounts = wordPageCountDefs.map { it.await() }
+            // 不再单独探测页数：阶段 1 的首页响应自带 pages。此前「探测失败 → 按 1 页
+            // 处理」会让该词只拉第 1 页，且交集非空时完全没有提示，结果被静默截断。
+            val wordPageCounts = words.associateWith { 1 }.toMutableMap()
 
             val wordProgress = words.associateWith { startPage - 1 }.toMutableMap()
             val wordIdSets = mutableMapOf<String, MutableSet<String>>().apply {
@@ -340,6 +329,7 @@ class SearchViewModel : ViewModel() {
                 // 请求成功即消费该页：即使 items 为空也必须推进游标。
                 // 否则阶段 2 会永远认为这一页没拉过，对同一页无限重试（直到限流才被动停止）。
                 wordProgress[word] = page
+                wordPageCounts[word] = resp.pages.coerceIn(1, 50)
                 if (resp.items.isNotEmpty()) {
                     wordIdSets[word]?.addAll(resp.items.map { it.id })
                     _multiAllComics.addAll(resp.items)
@@ -388,6 +378,8 @@ class SearchViewModel : ViewModel() {
                     // 成功即推进游标（空页同样算已消费），否则同一页会被无限重拉：
                     // 阶段 2 的循环条件只看「游标 < 总页数」，不推进就是死循环请求。
                     wordProgress[w] = (wordProgress[w] ?: 0) + 1
+                    // 阶段 1 失败过的词在这里补齐总页数，避免只拉到第 1 页就提前收口
+                    wordPageCounts[w] = resp.pages.coerceIn(1, 50)
                     if (resp.items.isNotEmpty()) {
                         _multiAllComics.addAll(resp.items)
                         wordIdSets[w]?.addAll(resp.items.map { it.id })

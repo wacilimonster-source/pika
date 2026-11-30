@@ -663,7 +663,10 @@ object DownloadManager {
      */
     private fun startSpeedSampler() {
         scope.launch {
-            var prevBytes = 0L
+            // 各任务上次采样的字节数：速度必须按任务自身增量算。
+            // 此前用所有任务的总字节增量算出「全局速度」再写给每个任务，
+            // totalSpeedFlow 求和后在 2 路并发时显示为真实的 2 倍、单任务速度也不准。
+            var prevBytesByTask = emptyMap<String, Long>()
             var prevAt = 0L
             while (true) {
                 val snapshot = _tasks.value
@@ -676,24 +679,35 @@ object DownloadManager {
                             }
                         }
                         prevAt = 0L
-                        prevBytes = 0L
+                        prevBytesByTask = emptyMap()
                     }
                     delay(5_000)
                     continue
                 }
                 val now = System.currentTimeMillis()
-                val bytes = snapshot.sumOf { it.totalBytes }
                 if (prevAt != 0L && now - prevAt >= 1500) {
-                    val speed = ((bytes - prevBytes) * 1000L / (now - prevAt)).coerceAtLeast(0L)
+                    val elapsed = now - prevAt
+                    val prev = prevBytesByTask
                     mutex.withLock {
                         _tasks.value = _tasks.value.map {
-                            if (it.status == DlStatus.DOWNLOADING) it.copy(bytesPerSecond = speed) else it.copy(bytesPerSecond = 0)
+                            if (it.status == DlStatus.DOWNLOADING) {
+                                // 本轮新启动的任务没有基线：本区间记 0，下个区间开始计速
+                                val baseline = prev[it.key] ?: it.totalBytes
+                                val speed = ((it.totalBytes - baseline) * 1000L / elapsed).coerceAtLeast(0L)
+                                it.copy(bytesPerSecond = speed)
+                            } else {
+                                it.copy(bytesPerSecond = 0)
+                            }
                         }
                     }
-                    prevBytes = bytes
+                    prevBytesByTask = snapshot
+                        .filter { it.status == DlStatus.DOWNLOADING }
+                        .associate { it.key to it.totalBytes }
                     prevAt = now
                 } else if (prevAt == 0L) {
-                    prevBytes = bytes
+                    prevBytesByTask = snapshot
+                        .filter { it.status == DlStatus.DOWNLOADING }
+                        .associate { it.key to it.totalBytes }
                     prevAt = now
                 }
                 delay(1000)

@@ -85,6 +85,8 @@ class FavouriteViewModel : ViewModel() {
     fun jumpToPage(page: Int) {
         needsRestore = false
         val gen = ++loadGeneration
+        val previousPage = _currentPage.value
+        val previousEndReached = _endReached.value
         _currentPage.value = page
         _endReached.value = true  // 防止加载期间 ComicGridView 触发 loadMore
         viewModelScope.launch {
@@ -100,7 +102,9 @@ class FavouriteViewModel : ViewModel() {
                 throw e
             } catch (e: Exception) {
                 if (gen != loadGeneration) return@launch
-                // 此前只在列表为空时提示，翻页失败完全静默——改为始终可感知
+                // 失败必须回滚页码：否则旧内容会顶着新页码显示，且 endReached 卡在 true
+                _currentPage.value = previousPage
+                _endReached.value = previousEndReached
                 _error.value = e.message ?: "加载失败"
             } finally {
                 if (gen == loadGeneration) _loading.value = false
@@ -154,6 +158,11 @@ class FavouriteViewModel : ViewModel() {
             jumpToPage(_savedCurrentPage)
         }
     }
+
+    /** 消费已由 Snackbar 展示的翻页错误，避免重进页面时重复提示（空列表态由 ErrorRetry 负责） */
+    fun consumeError() {
+        _error.value = null
+    }
 }
 
 /** 我的收藏页 */
@@ -179,6 +188,14 @@ fun FavouriteScreen(
     // 保存滚动位置（每次 Activity 暂停时都保存，覆盖所有导航场景）
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
         viewModel.saveScrollState(listState.firstVisibleItemIndex, currentPage)
+    }
+    // 翻页失败但列表已有旧数据时 ErrorRetry 分支不会出现，用 Snackbar 保证失败可感知
+    LaunchedEffect(error, comics.isEmpty()) {
+        val message = error
+        if (!message.isNullOrBlank() && comics.isNotEmpty()) {
+            snackbarHostState.showSnackbar(message)
+            viewModel.consumeError()
+        }
     }
     // 恢复滚动状态（导航返回后首次 recompose 时执行）
     LaunchedEffect(Unit) {

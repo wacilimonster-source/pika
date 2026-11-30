@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 
 private val Context.readerDataStore by preferencesDataStore(name = "pika_reader")
@@ -289,6 +291,9 @@ class ReaderPrefs private constructor(private val appContext: Context) {
     // 按 ref 存 "1,2,3" 形式的章节号串；进程内缓存避免抽屉每次打开都读盘
     private val chapterReadCache = java.util.concurrent.ConcurrentHashMap<String, Set<Int>>()
 
+    /** 串行化「读缓存 - 合并 - 写回」：并发 markChapterRead 各自基于旧集合写回会丢章节标记 */
+    private val chapterReadMutex = Mutex()
+
     suspend fun readChaptersAsync(ref: String): Set<Int> {
         chapterReadCache[ref]?.let { return it }
         val raw = runCatchingCancellable {
@@ -301,13 +306,17 @@ class ReaderPrefs private constructor(private val appContext: Context) {
 
     /** 标记某章已读（保存过该章进度即算读过；幂等） */
     suspend fun markChapterRead(ref: String, order: Int) {
-        val current = readChaptersAsync(ref)
-        if (order in current) return
-        val updated = current + order
-        chapterReadCache[ref] = updated
-        runCatchingCancellable {
-            appContext.readerDataStore.edit {
-                it[stringPreferencesKey(ReaderKeys.CHAPTERS_READ_PREFIX + ref)] = updated.joinToString(",")
+        // 切章时 load() 的「新章已读」与在途 saveProgress 的「旧章已读」会并发；
+        // 两边各自基于同一旧集合写回时，后写者会覆盖掉另一章的标记。
+        chapterReadMutex.withLock {
+            val current = readChaptersAsync(ref)
+            if (order in current) return
+            val updated = current + order
+            chapterReadCache[ref] = updated
+            runCatchingCancellable {
+                appContext.readerDataStore.edit {
+                    it[stringPreferencesKey(ReaderKeys.CHAPTERS_READ_PREFIX + ref)] = updated.joinToString(",")
+                }
             }
         }
     }

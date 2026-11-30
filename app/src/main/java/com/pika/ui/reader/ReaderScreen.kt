@@ -254,9 +254,6 @@ fun ReaderScreen(
 
     // ── 滚动流：页 ⇄ 行 换算（长图分割；纯函数见 WebtoonRows，可 JVM 单测） ──
     val sliceCounts = remember { mutableStateMapOf<Int, Int>() }
-    LaunchedEffect(scrollMode) {
-        if (!scrollMode) sliceCounts.clear()
-    }
     // 章内切片增量：批量落盘。onSliceCountResolved 每页都可能上报，即写即合并的
     // 字符串 join 是 O(既有条目) 且滚动中高频执行；改为 Map<章order, Map<page,count>>
     // 累积，在切章边界（重启换算缓存前）与阅读器退出时一次性合并写盘。
@@ -276,10 +273,12 @@ fun ReaderScreen(
     // 路由 order 在切章后不变，按它做 key 会让上一章的切片数污染新章的行换算；
     // 预置历史缓存后恢复定位前就有真实"页→行"换算，长图章节不再系统性偏早。
     // 重启时先落盘已累积的各章切片增量（键自带章 order，不随当前 vmOrder 混淆）
-    LaunchedEffect(vmOrder, pages.size) {
+    LaunchedEffect(vmOrder, pages.size, scrollMode) {
         flushSliceBatch()
         sliceCounts.clear()
-        if (pages.isNotEmpty()) {
+        // 离开滚动流时切片数会被清空；重新进入必须从磁盘缓存恢复，
+        // 否则 rowForPage 按 1 屏/页估算，长图章节会定位到更早的页。
+        if (scrollMode && pages.isNotEmpty()) {
             val cached = WebtoonSliceCache.load(ref, vmOrder, context)
             if (cached.isNotEmpty()) sliceCounts.putAll(cached)
         }
@@ -316,6 +315,8 @@ fun ReaderScreen(
     // 触发时 pages 必已是本章——VM 保证先赋 pages、后发布恢复页
     val pendingRestore by viewModel.pendingRestorePage.collectAsState()
     val restoring = remember { mutableStateOf(false) }
+    // 模式切换的待定位页：等组合切到目标模式、切片缓存恢复后再落点（见 onModeChange）
+    var pendingScrollTarget by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(pages.size, pendingRestore, scrollMode) {
         if (pages.isNotEmpty() && pendingRestore >= 0) {
             val target = pendingRestore.coerceAtMost(pages.size - 1)
@@ -503,6 +504,50 @@ fun ReaderScreen(
         panY = 0f
     }
 
+    /**
+     * 滚动流定位：先按已知切片缓存落到目标行，再在图片解析过程中校正（上限 3 秒）。
+     * 从横滑切回滚动流时切片数可能尚未恢复，行号会偏小，必须靠这里校正。
+     */
+    suspend fun scrollToRowWithCorrection(target: Int) {
+        restoring.value = true
+        try {
+            listState.scrollToItem(rowForPage(target))
+            val deadline = System.currentTimeMillis() + 3_000
+            var lastRow = -1
+            while (System.currentTimeMillis() < deadline) {
+                delay(150)
+                val row = rowForPage(target)
+                if (row != lastRow) {
+                    // 用户已手动滚走（偏离上次自动定位超过 2 行）时不再拉回
+                    val nearLast = lastRow == -1 ||
+                        kotlin.math.abs(listState.firstVisibleItemIndex - lastRow) <= 2
+                    if (nearLast) listState.scrollToItem(row)
+                    lastRow = row
+                }
+                if ((0 until target).all { sliceCounts.containsKey(it) }) break
+            }
+        } finally {
+            restoring.value = false
+        }
+    }
+
+    // 模式切换定位：等组合切到目标模式（滚动流还要等切片缓存恢复）后再落点。
+    // 以 scrollMode/pages.size 为 key，pendingScrollTarget 只在 effect 内消费，
+    // 避免「写入 null → key 变化 → 协程自我取消」。
+    LaunchedEffect(scrollMode, pages.size, vmOrder) {
+        val target = pendingScrollTarget ?: return@LaunchedEffect
+        if (pages.isEmpty()) return@LaunchedEffect
+        pendingScrollTarget = null
+        if (scrollMode) {
+            // 双保险：本 effect 可能先于上面的缓存恢复 effect 执行
+            val cached = WebtoonSliceCache.load(ref, vmOrder, context)
+            if (cached.isNotEmpty()) sliceCounts.putAll(cached)
+            scrollToRowWithCorrection(target.coerceIn(0, pages.size - 1))
+        } else {
+            pagerState.scrollToPage(target.coerceIn(0, (pages.size - 1).coerceAtLeast(0)))
+        }
+    }
+
     // 进度条拖动跳页：滚动流按页码映射到行，并沿用续读恢复的切片校正逻辑
     // （校正期间挂起进度写盘，避免跳转途中的页码被防抖写成进度）
     fun seekToPage(page: Int) {
@@ -513,25 +558,7 @@ fun ReaderScreen(
             if (!scrollMode) {
                 pagerState.scrollToPage(target)
             } else {
-                restoring.value = true
-                try {
-                    listState.scrollToItem(rowForPage(target))
-                    val deadline = System.currentTimeMillis() + 3_000
-                    var lastRow = -1
-                    while (System.currentTimeMillis() < deadline) {
-                        delay(150)
-                        val row = rowForPage(target)
-                        if (row != lastRow) {
-                            val nearLast = lastRow == -1 ||
-                                kotlin.math.abs(listState.firstVisibleItemIndex - lastRow) <= 2
-                            if (nearLast) listState.scrollToItem(row)
-                            lastRow = row
-                        }
-                        if ((0 until target).all { sliceCounts.containsKey(it) }) break
-                    }
-                } finally {
-                    restoring.value = false
-                }
+                scrollToRowWithCorrection(target)
             }
             viewModel.saveProgress(target)
             viewModel.recordRecentRead(target)
@@ -706,17 +733,9 @@ fun ReaderScreen(
                             resetZoom()
                             scrollMode = mode
                             ReaderPrefs.current().readerMode = if (mode) 0 else 1
-                            scope.launch {
-                                if (mode) {
-                                    // 页码 → 行号必须用 rowForPage：rowToPage 方向相反，
-                                    // 用反会把页码当行号，长图分屏章节切滚动流会跳回前面几十页
-                                    listState.scrollToItem(rowForPage(target))
-                                } else {
-                                    pagerState.scrollToPage(
-                                        target.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
-                                    )
-                                }
-                            }
+                            // 交给定位 effect：滚动流必须等切片缓存恢复后再按真实行号落点。
+                            // 页面尚未加载时不要接管定位，否则会覆盖随后到达的续读进度恢复。
+                            if (pages.isNotEmpty()) pendingScrollTarget = target
                         }
                     },
                     brightness = brightness,
